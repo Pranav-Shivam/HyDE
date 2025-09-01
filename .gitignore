@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+.envrc
+temp/
+*.pdf
+*.env
+*.logs
+*.log
+*.wav

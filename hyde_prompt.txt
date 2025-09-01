@@ -1,0 +1,15 @@
+Given the following query:
+[Your Query]
+
+Generate three distinct and insightful questions using these approaches:
+
+Essence Question:
+Rephrase the query to explore its underlying principles and offer a fresh perspective.
+
+Systems Question:
+Examine the relationships and interdependencies between the key concepts.
+
+Application Question:
+Focus on real-world implementations, challenges, and actionable insights related to the query.
+
+Each question should be directly related to the original query. Provide only the final three questions without additional commentary.

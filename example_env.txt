@@ -1,0 +1,65 @@
+# Environment Variables for Hyde RAG Pipeline
+# Copy this file to .env and fill in your values
+
+# Required: OpenAI API Key
+# Get your API key from: https://platform.openai.com/api-keys
+OPENAI_API_KEY=your_openai_api_key_here
+
+# Optional: Model Configuration
+# Default: gpt-4o-mini
+# Available options: gpt-4o-mini, gpt-4, gpt-3.5-turbo, etc.
+RAG_LLM_MODEL=gpt-4o-mini
+
+# Optional: Embedding Model
+# Default: all-MiniLM-L6-v2
+EMBEDDING_MODEL_NAME=all-MiniLM-L6-v2
+
+# Optional: Reranker Model
+# Default: cross-encoder/ms-marco-MiniLM-L-6-v2
+RERANKER_MODEL_NAME=cross-encoder/ms-marco-MiniLM-L-6-v2
+
+# Optional: Pipeline Hyperparameters
+# Default: 50
+CANDIDATE_POOL=50
+
+# Default: 20
+RERANK_TOPN=20
+
+# Default: 0.45 (fraction of context tokens for evidence)
+EVIDENCE_TARGET_RATIO=0.45
+
+# Default: 8192
+CONTEXT_TOKENS=8192
+
+# Default: 120
+MAX_COMPRESSED_PER_ITEM=120
+
+# Default: 4 (FiD micro-batch size)
+BATCH_SIZE=4
+
+# Default: 0.6 (MMR lambda parameter)
+MMR_LAMBDA=0.6
+
+# Optional: Value Weights (must sum to 1.0)
+# Default: 0.6
+RELEVANCE_WEIGHT=0.6
+
+# Default: 0.3
+NOVELTY_WEIGHT=0.3
+
+# Default: 0.1
+AUTHORITY_WEIGHT=0.1
+
+# Optional: GPU Configuration
+# Default: 0.8 (fraction of GPU memory to use)
+GPU_MEMORY_FRACTION=0.8
+
+# Default: true (enable cuDNN benchmarking)
+ENABLE_CUDNN_BENCHMARK=true
+
+# Instructions:
+# 1. Copy this file to .env in the same directory as hyde.py
+# 2. Replace 'your_openai_api_key_here' with your actual OpenAI API key
+# 3. Optionally modify any configuration values as needed
+# 4. Make sure .env is in your .gitignore to avoid committing sensitive data
+# 5. Value weights (RELEVANCE_WEIGHT, NOVELTY_WEIGHT, AUTHORITY_WEIGHT) must sum to 1.0
