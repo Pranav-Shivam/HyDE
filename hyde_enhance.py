@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from contextlib import asynccontextmanager
 import uvicorn
 
 # Optional tiktoken for accurate token estimation
@@ -95,6 +96,16 @@ class RAGConfig:
     # Compression flags (disabled by default for clean PDF chunks)
     enable_extractive_compression: bool = os.getenv("ENABLE_EXTRACTIVE_COMPRESSION", "false").lower() == "true"
     enable_llm_compression: bool = os.getenv("ENABLE_LLM_COMPRESSION", "false").lower() == "true"
+
+    # Performance optimization flags
+    llm_concurrency: int = int(os.getenv("LLM_CONCURRENCY", "3"))
+    enable_verification: bool = os.getenv("ENABLE_VERIFICATION", "true").lower() == "true"
+    enable_model_warmup: bool = os.getenv("ENABLE_MODEL_WARMUP", "true").lower() == "true"
+
+    # Optimized FiD parameters for speed
+    fid_batch_note_tokens: int = int(os.getenv("FID_BATCH_NOTE_TOKENS", "120"))
+    fid_final_answer_tokens: int = int(os.getenv("FID_FINAL_ANSWER_TOKENS", "400"))
+    fid_batch_threshold: float = float(os.getenv("FID_BATCH_THRESHOLD", "0.4"))
 
     def __post_init__(self):
         if self.model_approach == "openai" and not self.openai_api_key:
@@ -758,7 +769,7 @@ class FiDService:
         batches = []
         current_batch = []
         current_tokens = base_prompt_tokens
-        max_batch_tokens = self.config.context_tokens * 0.3
+        max_batch_tokens = self.config.context_tokens * self.config.fid_batch_threshold
 
         for chunk in chunks:
             chunk_text = chunk.chunk.compressed or chunk.text
@@ -782,13 +793,12 @@ class FiDService:
         return batches
 
     async def batch_summarize_evidence(self, batches: List[List[ScoredChunk]], user_query: str) -> List[str]:
-        logger.info(f"Processing {len(batches)} batches for evidence summarization")
-        notes = []
+        logger.info(f"Processing {len(batches)} batches for evidence summarization (parallel={self.config.llm_concurrency})")
         base_prompt = f"USER QUERY: {user_query}\n\nEVIDENCE:\n"
-        base_tokens = self.token_estimator.estimate(base_prompt)
+        semaphore = asyncio.Semaphore(self.config.llm_concurrency)
 
-        for i, batch in enumerate(batches):
-            logger.debug(f"Processing batch {i+1}/{len(batches)} with {len(batch)} chunks")
+        async def summarize_one_batch(batch_idx: int, batch: List[ScoredChunk]) -> str:
+            logger.debug(f"Processing batch {batch_idx+1}/{len(batches)} with {len(batch)} chunks")
             prompt_lines = []
             for chunk in batch:
                 chunk_text = chunk.chunk.compressed or chunk.text
@@ -800,22 +810,27 @@ class FiDService:
                 f"{base_prompt}" + "\n".join(prompt_lines)
             )
 
-            try:
+            async with semaphore:
                 start_time = time.time()
-                note = await self.llm_service.compress(
-                    prompt,
-                    max_tokens=160,
-                    instruction="Produce 1-3 concise sentences with citations:"
-                )
-                batch_time = time.time() - start_time
-                logger.debug(f"Batch {i+1} summarized in {batch_time:.2f}s")
-                notes.append(note)
-            except Exception as e:
-                logger.error(f"Failed to generate batch note {i+1}: {e}")
-                notes.append(f"Error processing batch: {e}")
+                try:
+                    note = await self.llm_service.compress(
+                        prompt,
+                        max_tokens=self.config.fid_batch_note_tokens,
+                        instruction="Produce 1-3 concise sentences with citations:"
+                    )
+                    batch_time = time.time() - start_time
+                    logger.debug(f"Batch {batch_idx+1} summarized in {batch_time:.2f}s")
+                    return note
+                except Exception as e:
+                    logger.error(f"Failed to generate batch note {batch_idx+1}: {e}")
+                    return f"Error processing batch: {e}"
 
+        # Run all batches in parallel with semaphore limiting concurrency
+        tasks = [summarize_one_batch(i, batch) for i, batch in enumerate(batches)]
+        notes = await asyncio.gather(*tasks)
+        
         logger.info(f"Completed processing {len(batches)} batches, generated {len(notes)} notes")
-        return notes
+        return list(notes)
 
     async def synthesize_final_answer(self, notes: List[str], user_query: str, 
                                     evidence_digest: str, bookend: str) -> str:
@@ -832,7 +847,7 @@ class FiDService:
         try:
             return await self.llm_service.compress(
                 prompt,
-                max_tokens=512,
+                max_tokens=self.config.fid_final_answer_tokens,
                 instruction="Produce final answer with inline citations:"
             )
         except Exception as e:
@@ -1048,12 +1063,16 @@ class RAGPipeline:
             final_answer = await self.fid_service.synthesize_final_answer(notes, user_query, evidence_digest, bookend)
             metrics["fid_time"] = time.time() - fid_start
 
-            # 10. Self-verification with sorted extras
-            logger.info("Phase 10: Self-verification and potential retrieval hop")
+            # 10. Self-verification with sorted extras (optional)
             verify_start = time.time()
-            final_answer_updated, hopped = await self.self_verification_service.verify_and_maybe_hop(
-                final_answer, selected_chunks, all_chunks, user_query
-            )
+            if self.config.enable_verification:
+                logger.info("Phase 10: Self-verification and potential retrieval hop")
+                final_answer_updated, hopped = await self.self_verification_service.verify_and_maybe_hop(
+                    final_answer, selected_chunks, all_chunks, user_query
+                )
+            else:
+                logger.info("Phase 10: Self-verification disabled for speed")
+                final_answer_updated, hopped = final_answer, False
             metrics["verification_time"] = time.time() - verify_start
             metrics["hopped"] = hopped
 
@@ -1149,21 +1168,42 @@ class QueryResponse(BaseModel):
 # ---------------------------
 # FastAPI Application
 # ---------------------------
-app = FastAPI(
-    title="Enhanced RAG Pipeline API",
-    description="Complete budgeted RAG pipeline with all missing features implemented",
-    version="2.0.0"
-)
-
 # Global pipeline instance
 pipeline = None
 
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
     global pipeline
     logger.info("Initializing RAG Pipeline...")
-    pipeline = RAGPipeline()
+    config = RAGConfig()
+    pipeline = RAGPipeline(config)
+    
+    # Model warmup to eliminate cold start
+    if config.enable_model_warmup:
+        try:
+            logger.info("Warming up models...")
+            warmup_start = time.time()
+            # Warm up embedder
+            _ = pipeline.shared_embedder.embed_texts(["warmup query"])
+            # Warm up cross-encoder
+            _ = pipeline.scoring_service.cross_encoder_service._get_reranker()
+            warmup_time = time.time() - warmup_start
+            logger.info(f"Model warmup completed in {warmup_time:.2f}s")
+        except Exception as e:
+            logger.warning(f"Model warmup failed: {e}")
+    
     logger.info("RAG Pipeline ready!")
+    yield
+    # Shutdown (cleanup if needed)
+    logger.info("Shutting down RAG Pipeline...")
+
+app = FastAPI(
+    title="Enhanced RAG Pipeline API",
+    description="Complete budgeted RAG pipeline with all missing features implemented",
+    version="2.0.0",
+    lifespan=lifespan
+)
 
 @app.post("/query", response_model=QueryResponse)
 async def process_query(request: QueryRequest, background_tasks: BackgroundTasks):
